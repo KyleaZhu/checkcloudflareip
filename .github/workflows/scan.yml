@@ -10,9 +10,18 @@ on:
 permissions:
   contents: write
 
+# 同一时间只跑一个，避免两次扫描互相覆盖 bestip.txt
+concurrency:
+  group: scan-cf
+  cancel-in-progress: false
+
 jobs:
   scan:
     runs-on: ubuntu-latest
+    # 显式限制总时长，留出比 GitHub 默认 360 分钟更早的缓冲，避免被平台强杀拿不到日志
+    timeout-minutes: 330
+    env:
+      PYTHONUNBUFFERED: "1"
 
     steps:
     - name: 拉取仓库代码
@@ -24,8 +33,7 @@ jobs:
         python-version: '3.10'
 
     - name: 执行 IP 扫描脚本
-      run: |
-        python main.py
+      run: python main.py
 
     - name: 提交并推送结果 (bestip.txt)
       run: |
@@ -33,4 +41,9 @@ jobs:
         git config --local user.name "github-actions[bot]"
         git add bestip.txt
         # 只有当 bestip.txt 有变化时才 commit，避免无意义提交
-        git diff --staged --quiet || (git commit -m "auto: update bestip.txt" && git push)
+        if git diff --staged --quiet; then
+          echo "bestip.txt 无变化，跳过提交"
+        else
+          git commit -m "auto: update bestip.txt"
+          git push
+        fi
