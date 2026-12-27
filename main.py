@@ -1,3 +1,5 @@
+"""扫描 Cloudflare 可用 IP 并写入 bestip.txt。"""
+
 import ipaddress
 import os
 import re
@@ -21,7 +23,7 @@ TCP_TIMEOUT = 0.6
 MAX_WORKERS = 512
 EDGE_MAX_WORKERS = 1024
 
-# 第一步（TCP + TLS + 证书校验）使用的 SNI。
+# 第一步使用的 SNI，这一步一次连接完成 TCP 探测、TLS 握手和证书校验。
 TLS_DOMAIN = "www.cloudflare.com"
 
 # 第二步 TLS 握手的 SNI，以及 HTTP 请求的 Host。
@@ -40,29 +42,29 @@ IN_FLIGHT_FACTOR = 2
 # 第一阶段每提交这么多个 IP 打印一次进度。
 PROGRESS_EVERY = 1_000_000
 
-IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
-
 
 def _make_verify_context() -> ssl.SSLContext:
+    """创建校验证书链与主机名的 SSLContext。"""
     context = ssl.create_default_context()
     context.hostname_checks_common_name = False
     return context
 
 
 def _make_insecure_context() -> ssl.SSLContext:
+    """创建不校验证书的 SSLContext。"""
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     return context
 
 
-# SSLContext 创建开销大（每次都要加载 CA 证书包），且创建后只读、可跨线程共享，全局复用。
+# SSLContext 每次创建都要加载 CA 证书包，开销很大；创建后只读且可跨线程共享，因此全局复用。
 VERIFY_CONTEXT = _make_verify_context()
 INSECURE_CONTEXT = _make_insecure_context()
 
 
-def load_ip_ranges(file_path: str = IP_RANGES_FILE) -> list[IPNetwork]:
-    """从文件读取 CIDR IP 段，支持空格或换行分隔；忽略 # 注释。"""
+def load_ip_ranges(file_path: str = IP_RANGES_FILE) -> list[str]:
+    """从文件读取 CIDR IP 段，支持空格或换行分隔，忽略 # 注释。"""
     with open(file_path, encoding="utf-8") as file:
         content = file.read()
 
@@ -75,26 +77,13 @@ def load_ip_ranges(file_path: str = IP_RANGES_FILE) -> list[IPNetwork]:
     if not cidr_list:
         raise ValueError(f"文件 {file_path} 中没有有效的 CIDR IP 段。")
 
-    networks = []
-    for cidr in cidr_list:
-        try:
-            networks.append(ipaddress.ip_network(cidr, strict=False))
-        except ValueError as exc:
-            raise ValueError(f"无效的 CIDR {cidr!r}: {exc}") from exc
-
-    return networks
+    return cidr_list
 
 
-def count_hosts(network: IPNetwork) -> int:
-    """估算网段可用主机数，不做展开。"""
-    if network.prefixlen >= network.max_prefixlen - 1:
-        return network.num_addresses
-    return network.num_addresses - 2
-
-
-def iter_ips(networks: list[IPNetwork]) -> Iterator[str]:
+def iter_ips(cidr_list: list[str]) -> Iterator[str]:
     """惰性展开网段，避免一次性在内存里构造上千万个 IP 字符串。"""
-    for network in networks:
+    for cidr in cidr_list:
+        network = ipaddress.ip_network(cidr, strict=False)
         for host in network.hosts():
             yield str(host)
 
@@ -107,7 +96,7 @@ def open_tls(
     connect_timeout: float = TIMEOUT,
     handshake_timeout: float = TIMEOUT,
 ) -> ssl.SSLSocket:
-    """连接 IP:443 并完成 TLS 握手（SNI=server_name）。"""
+    """连接 IP:443 并完成 TLS 握手，SNI 使用 server_name。"""
     sock = socket.create_connection((ip, 443), timeout=connect_timeout)
     sock.settimeout(handshake_timeout)
     try:
@@ -125,10 +114,9 @@ def scan_stream(
     ips: Iterable[str],
     max_workers: int,
     log_template: str,
-    stats: dict[str, int],
     progress_every: int = 0,
 ) -> Iterator[str]:
-    """流式并发探测：在途任务不超过 max_workers * IN_FLIGHT_FACTOR，逐个产出命中 IP。"""
+    """流式并发探测，在途任务不超过 max_workers 乘以 IN_FLIGHT_FACTOR，逐个产出命中 IP。"""
     window = max_workers * IN_FLIGHT_FACTOR
     pending: dict[Future, str] = {}
 
@@ -137,23 +125,19 @@ def scan_stream(
         try:
             ok = future.result()
         except Exception:
-            # 探测函数本身应捕获预期异常，这里兜底并计数，避免静默吞错。
-            stats["errors"] += 1
+            # 探测函数本身应捕获预期异常，这里兜底，异常视为未命中。
             return None
         if ok:
-            stats["hits"] += 1
             print(log_template.format(ip=ip), flush=True)
             return ip
         return None
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        submitted = 0
         for ip in ips:
-            stats["submitted"] += 1
-            if progress_every and stats["submitted"] % progress_every == 0:
-                print(
-                    f"  ... 已探测 {stats['submitted']} 个，命中 {stats['hits']} 个",
-                    flush=True,
-                )
+            submitted += 1
+            if progress_every and submitted % progress_every == 0:
+                print(f"  ... 已探测 {submitted} 个", flush=True)
             pending[executor.submit(probe, ip)] = ip
             if len(pending) >= window:
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
@@ -234,8 +218,8 @@ def probe_custom_domain(ip: str) -> bool:
 
 
 def save_best_ips(ip_list: list[str], file_path: str) -> bool:
-    """将有效 IP 去重排序后原子写入；没有有效 IP 时保留旧文件并返回 False。"""
-    unique_ips = sorted(set(ip_list))
+    """将有效 IP 去重并按 IP 数值升序排序后原子写入，没有有效 IP 时保留旧文件并返回 False。"""
+    unique_ips = sorted(set(ip_list), key=lambda ip: int(ipaddress.IPv4Address(ip)))
     if not unique_ips:
         return False
 
@@ -247,59 +231,43 @@ def save_best_ips(ip_list: list[str], file_path: str) -> bool:
     return True
 
 
-def new_stats() -> dict[str, int]:
-    return {"submitted": 0, "hits": 0, "errors": 0}
-
-
 # ========================= 主流程：流式三步探测 =========================
 
 
 def main() -> int:
-    networks = load_ip_ranges(IP_RANGES_FILE)
-    total = sum(count_hosts(network) for network in networks)
+    """依次执行三步探测，将最终有效 IP 保存到 bestip.txt。"""
+    cidr_list = load_ip_ranges(IP_RANGES_FILE)
     print(
-        f"开始扫描 {len(networks)} 个 IP 段，共 {total} 个 IP（流式处理，不一次性展开）...\n",
+        f"开始扫描 {len(cidr_list)} 个 IP 段（流式展开）...\n",
         flush=True,
     )
 
     # 第一步：一次连接完成 TCP 443 + TLS + 校验 www.cloudflare.com 证书。
-    edge_stats = new_stats()
     edge_ips = scan_stream(
         probe_edge,
-        iter_ips(networks),
+        iter_ips(cidr_list),
         EDGE_MAX_WORKERS,
         "[TLS] 证书通过: {ip}",
-        edge_stats,
         progress_every=PROGRESS_EVERY,
     )
 
     # 第二步：SNI 和 Host 均为 crypto.cloudflare.com，要求返回 301。
-    http_stats = new_stats()
     http_ips = scan_stream(
         probe_http_301,
         edge_ips,
         MAX_WORKERS,
         "[HTTP 301] 有效 IP: {ip}",
-        http_stats,
     )
 
     # 第三步：SNI 为自定义域名，校验返回证书包含该域名。
-    custom_stats = new_stats()
     valid_ips = list(
         scan_stream(
             probe_custom_domain,
             http_ips,
             MAX_WORKERS,
             f"[CUSTOM TLS] 证书匹配 {CUSTOM_DOMAIN}: {{ip}}",
-            custom_stats,
         )
     )
-
-    print("\n漏斗统计：")
-    print(f"  候选总数:    {total}")
-    print(f"  证书通过:    {edge_stats['hits']}（探测异常 {edge_stats['errors']}）")
-    print(f"  HTTP 301:    {http_stats['hits']}（探测异常 {http_stats['errors']}）")
-    print(f"  自定义域名:  {custom_stats['hits']}（探测异常 {custom_stats['errors']}）")
 
     if not save_best_ips(valid_ips, BESTIP_FILE):
         print(
