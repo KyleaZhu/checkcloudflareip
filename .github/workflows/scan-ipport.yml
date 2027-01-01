@@ -1,0 +1,48 @@
+name: CF IP:Port Scanner
+
+on:
+  # 扫描仓库根目录 ip.txt 中的 ip:port#注释 列表，手动触发
+  workflow_dispatch:
+  # 可选：支持定时自动运行，例如每 6 小时一次
+  # schedule:
+  #   - cron: '0 */6 * * *'
+
+permissions:
+  contents: write
+
+# 同一时间只跑一个，避免两次扫描互相覆盖结果文件
+concurrency:
+  group: scan-cf-ipport
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+    - name: 拉取仓库代码
+      uses: actions/checkout@v4
+
+    - name: 设置 Python 环境
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+
+    - name: 执行 ip:port 扫描脚本
+      run: python scan_ipport.py
+
+    - name: 提交并推送结果 (bestip_ipport.txt)
+      run: |
+        git config --local user.email "github-actions[bot]@users.noreply.github.com"
+        git config --local user.name "github-actions[bot]"
+        git add bestip_ipport.txt
+        # 只有当结果文件有变化时才 commit，避免无意义提交
+        if git diff --staged --quiet; then
+          echo "bestip_ipport.txt 无变化，跳过提交"
+        else
+          git commit -m "auto: update bestip_ipport.txt"
+          git push
+        fi
