@@ -29,7 +29,7 @@ TLS_DOMAIN = "www.cloudflare.com"
 HTTP_DOMAIN = "crypto.cloudflare.com"
 
 # 第三步使用自己托管在 Cloudflare 上的域名验证证书。
-CUSTOM_DOMAIN = "gcp.xdu.qzz.io"
+CUSTOM_DOMAIN = "edt.xdu.qzz.io"
 
 # 输入、输出配置
 IP_FILE = "ip.txt"

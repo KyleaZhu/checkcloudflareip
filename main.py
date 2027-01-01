@@ -27,7 +27,7 @@ EDGE_MAX_WORKERS = 1024
 TLS_DOMAIN = "www.cloudflare.com"
 
 # 第二步使用自己托管在 Cloudflare 上的域名请求 /cdn-cgi/trace。
-CUSTOM_DOMAIN = "gcp.xdu.qzz.io"
+CUSTOM_DOMAIN = "edt.xdu.qzz.io"
 TRACE_PATH = "/cdn-cgi/trace"
 
 # 输入、输出配置
