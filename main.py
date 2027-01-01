@@ -1,8 +1,8 @@
 """扫描 Cloudflare 可用 IP 并写入 bestip.txt。"""
 
+import http.client
 import ipaddress
 import os
-import re
 import socket
 import ssl
 import sys
@@ -26,11 +26,9 @@ EDGE_MAX_WORKERS = 1024
 # 第一步使用的 SNI，这一步一次连接完成 TCP 探测、TLS 握手和证书校验。
 TLS_DOMAIN = "www.cloudflare.com"
 
-# 第二步 TLS 握手的 SNI，以及 HTTP 请求的 Host。
-HTTP_DOMAIN = "crypto.cloudflare.com"
-
-# 第三步使用自己托管在 Cloudflare 上的域名验证证书。
+# 第二步使用自己托管在 Cloudflare 上的域名请求 /cdn-cgi/trace。
 CUSTOM_DOMAIN = "gcp.xdu.qzz.io"
+TRACE_PATH = "/cdn-cgi/trace"
 
 # 输入、输出配置
 IP_RANGES_FILE = "ip.txt"
@@ -50,17 +48,8 @@ def _make_verify_context() -> ssl.SSLContext:
     return context
 
 
-def _make_insecure_context() -> ssl.SSLContext:
-    """创建不校验证书的 SSLContext。"""
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    return context
-
-
 # SSLContext 每次创建都要加载 CA 证书包，开销很大；创建后只读且可跨线程共享，因此全局复用。
 VERIFY_CONTEXT = _make_verify_context()
-INSECURE_CONTEXT = _make_insecure_context()
 
 
 def load_ip_ranges(file_path: str = IP_RANGES_FILE) -> list[str]:
@@ -170,47 +159,35 @@ def probe_edge(ip: str) -> bool:
         return False
 
 
-# ========================= 第二步：HTTP 301 验证 =========================
+# ========================= 第二步：HTTPS trace 校验 =========================
 
 
-def probe_http_301(ip: str) -> bool:
-    """使用 crypto.cloudflare.com 作为 TLS SNI 和 HTTP Host，严格检查 301。"""
+def probe_trace(ip: str) -> bool:
+    """用自定义域名作为 SNI/Host 请求 /cdn-cgi/trace，校验返回的是该域名的 Cloudflare HTTPS 响应。"""
     try:
-        with open_tls(ip, HTTP_DOMAIN, INSECURE_CONTEXT) as tls_sock:
+        with open_tls(ip, CUSTOM_DOMAIN, VERIFY_CONTEXT) as tls_sock:
             request = (
-                "GET / HTTP/1.1\r\n"
-                f"Host: {HTTP_DOMAIN}\r\n"
+                f"GET {TRACE_PATH} HTTP/1.1\r\n"
+                f"Host: {CUSTOM_DOMAIN}\r\n"
                 "User-Agent: Mozilla/5.0\r\n"
                 "Connection: close\r\n"
                 "\r\n"
             ).encode("ascii")
             tls_sock.sendall(request)
 
-            response = b""
-            while b"\r\n" not in response and len(response) < 8192:
-                chunk = tls_sock.recv(1024)
-                if not chunk:
-                    break
-                response += chunk
-
-            status_line = response.decode("ascii", errors="ignore").split(
-                "\r\n", 1
-            )[0]
-            match = re.match(r"HTTP/\d\.\d\s+(\d{3})(?:\s|$)", status_line)
-            return bool(match and match.group(1) == "301")
-    except (OSError, ssl.SSLError, ValueError):
-        return False
-
-
-# ========================= 第三步：自定义域名验证 =========================
-
-
-def probe_custom_domain(ip: str) -> bool:
-    """使用自定义域名作为 TLS SNI，确认返回证书包含该域名。"""
-    try:
-        with open_tls(ip, CUSTOM_DOMAIN, VERIFY_CONTEXT):
-            return True
-    except (OSError, ssl.SSLError, ValueError):
+            response = http.client.HTTPResponse(tls_sock)
+            response.begin()
+            body = response.read().decode("utf-8", errors="replace")
+            trace_fields = dict(
+                line.split("=", 1) for line in body.splitlines() if "=" in line
+            )
+            return (
+                response.status == 200
+                and response.getheader("Server", "").lower() == "cloudflare"
+                and trace_fields.get("h") == CUSTOM_DOMAIN
+                and trace_fields.get("visit_scheme") == "https"
+            )
+    except (OSError, ssl.SSLError, ValueError, http.client.HTTPException):
         return False
 
 
@@ -231,11 +208,11 @@ def save_best_ips(ip_list: list[str], file_path: str) -> bool:
     return True
 
 
-# ========================= 主流程：流式三步探测 =========================
+# ========================= 主流程：流式两步探测 =========================
 
 
 def main() -> int:
-    """依次执行三步探测，将最终有效 IP 保存到 bestip.txt。"""
+    """依次执行两步探测，将最终有效 IP 保存到 bestip.txt。"""
     cidr_list = load_ip_ranges(IP_RANGES_FILE)
     print(
         f"开始扫描 {len(cidr_list)} 个 IP 段（流式展开）...\n",
@@ -251,21 +228,13 @@ def main() -> int:
         progress_every=PROGRESS_EVERY,
     )
 
-    # 第二步：SNI 和 Host 均为 crypto.cloudflare.com，要求返回 301。
-    http_ips = scan_stream(
-        probe_http_301,
-        edge_ips,
-        MAX_WORKERS,
-        "[HTTP 301] 有效 IP: {ip}",
-    )
-
-    # 第三步：SNI 为自定义域名，校验返回证书包含该域名。
+    # 第二步：SNI/Host 均为自定义域名，请求 /cdn-cgi/trace 校验 Cloudflare 响应。
     valid_ips = list(
         scan_stream(
-            probe_custom_domain,
-            http_ips,
+            probe_trace,
+            edge_ips,
             MAX_WORKERS,
-            f"[CUSTOM TLS] 证书匹配 {CUSTOM_DOMAIN}: {{ip}}",
+            f"[TRACE] Cloudflare 响应通过 {CUSTOM_DOMAIN}: {{ip}}",
         )
     )
 
